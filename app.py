@@ -112,6 +112,435 @@ def login_required(f):
     return decorated_function
 
 
+def parse_expiry_date(expiry_value):
+    """Parse expiry date from various formats to date object."""
+    if expiry_value is None:
+        return None
+    
+    if isinstance(expiry_value, datetime):
+        return expiry_value.date()
+    
+    if isinstance(expiry_value, str):
+        try:
+            return datetime.strptime(expiry_value[:10], '%Y-%m-%d').date()
+        except Exception:
+            try:
+                return datetime.strptime(expiry_value[:10], '%d/%m/%Y').date()
+            except Exception:
+                return None
+    return None
+
+
+def get_available_inventory_batches(item_id=None, medicine_name=None):
+    """
+    Get all available inventory batches for an item, sorted by FEFO (First Expiry, First Out).
+    Returns batches that are not expired and have quantity > 0.
+    """
+    if db is None:
+        return []
+    
+    today = datetime.now(timezone.utc).date()
+    batches = []
+    
+    try:
+        inv_ref = db.collection('inventory')
+        
+        if item_id:
+            query = inv_ref.where('item_id', '==', item_id)
+            docs = query.stream()
+        elif medicine_name:
+            query = inv_ref.where('name', '==', medicine_name)
+            docs = query.stream()
+        else:
+            docs = inv_ref.stream()
+        
+        for doc in docs:
+            data = doc.to_dict() or {}
+            batch_id = doc.id
+            name = data.get('name', 'Unknown')
+            
+            qty = 0
+            try:
+                qty = int(data.get('qty') or data.get('quantity') or data.get('stock') or 0)
+            except Exception:
+                qty = 0
+            
+            if qty <= 0:
+                continue
+            
+            expiry = data.get('expiry') or data.get('expiration')
+            exp_date = parse_expiry_date(expiry)
+            
+            if exp_date and exp_date < today:
+                continue
+            
+            batch = {
+                'id': batch_id,
+                'name': name,
+                'qty': qty,
+                'expiry': exp_date,
+                'expiry_raw': expiry,
+                'batch_number': data.get('batch') or data.get('batch_number') or batch_id[:8],
+                'item_id': data.get('item_id') or item_id,
+            }
+            batches.append(batch)
+        
+        batches.sort(key=lambda x: (x['expiry'] is None, x['expiry']))
+        
+    except Exception as e:
+        print(f"Error getting inventory batches: {str(e)}")
+        batches = []
+    
+    return batches
+
+
+def get_medicine_stock(medicine_id):
+    """
+    Get medicine stock from medicines collection (fallback if no inventory batches).
+    """
+    if db is None:
+        return 0, None
+    
+    try:
+        med_ref = db.collection('medicines').document(medicine_id)
+        med_doc = med_ref.get()
+        
+        if not med_doc.exists:
+            return 0, None
+        
+        data = med_doc.to_dict() or {}
+        stock = 0
+        try:
+            stock = int(data.get('stock') or 0)
+        except Exception:
+            stock = 0
+        
+        expiry = data.get('expiry') or data.get('expiration')
+        exp_date = parse_expiry_date(expiry)
+        
+        today = datetime.now(timezone.utc).date()
+        if exp_date and exp_date < today:
+            return 0, exp_date
+        
+        return stock, exp_date
+        
+    except Exception as e:
+        print(f"Error getting medicine stock: {str(e)}")
+        return 0, None
+
+
+def check_stock_availability(items):
+    """
+    Check if all items are available in sufficient quantity.
+    Returns (is_available, errors, allocation_plan)
+    
+    allocation_plan contains:
+    - For each item: list of batches to use with quantities
+    - Total quantities per item
+    """
+    errors = []
+    allocation_plan = {}
+    today = datetime.now(timezone.utc).date()
+    
+    for item in items:
+        item_id = item.get('item_id') or item.get('id') or item.get('medicine_id')
+        name = item.get('name') or item.get('medicine_name') or 'Unknown Item'
+        requested_qty = 0
+        try:
+            requested_qty = int(item.get('quantity') or item.get('qty') or 0)
+        except Exception:
+            requested_qty = 0
+        
+        if requested_qty <= 0:
+            continue
+        
+        batches = get_available_inventory_batches(item_id=item_id, medicine_name=name)
+        
+        if batches:
+            total_available = sum(b['qty'] for b in batches)
+            
+            if total_available < requested_qty:
+                errors.append({
+                    'item_id': item_id,
+                    'name': name,
+                    'requested': requested_qty,
+                    'available': total_available,
+                    'reason': f'Insufficient stock. Requested: {requested_qty}, Available: {total_available}'
+                })
+                continue
+            
+            allocation = []
+            remaining = requested_qty
+            
+            for batch in batches:
+                if remaining <= 0:
+                    break
+                
+                use_qty = min(batch['qty'], remaining)
+                allocation.append({
+                    'batch_id': batch['id'],
+                    'batch_number': batch['batch_number'],
+                    'qty': use_qty,
+                    'expiry': batch['expiry'],
+                    'name': batch['name']
+                })
+                remaining -= use_qty
+            
+            allocation_plan[item_id or name] = {
+                'name': name,
+                'requested': requested_qty,
+                'allocation': allocation,
+                'total_allocated': requested_qty
+            }
+            
+        else:
+            stock, exp_date = get_medicine_stock(item_id)
+            
+            if exp_date and exp_date < today:
+                errors.append({
+                    'item_id': item_id,
+                    'name': name,
+                    'requested': requested_qty,
+                    'available': 0,
+                    'reason': f'Medicine expired. Expiry date: {exp_date}'
+                })
+                continue
+            
+            if stock < requested_qty:
+                errors.append({
+                    'item_id': item_id,
+                    'name': name,
+                    'requested': requested_qty,
+                    'available': stock,
+                    'reason': f'Insufficient stock. Requested: {requested_qty}, Available: {stock}'
+                })
+                continue
+            
+            allocation_plan[item_id or name] = {
+                'name': name,
+                'requested': requested_qty,
+                'allocation': [{
+                    'batch_id': None,
+                    'batch_number': 'N/A',
+                    'qty': requested_qty,
+                    'expiry': exp_date,
+                    'name': name
+                }],
+                'total_allocated': requested_qty,
+                'use_medicine_collection': True
+            }
+    
+    is_available = len(errors) == 0
+    return is_available, errors, allocation_plan
+
+
+def deduct_stock_with_transaction(allocation_plan):
+    """
+    Deduct stock from inventory using Firestore transactions for atomicity.
+    Returns (success, errors)
+    """
+    if db is None:
+        return False, ['Database not initialized']
+    
+    errors = []
+    successful_allocations = []
+    
+    try:
+        @firestore.transactional
+        def update_inventory(transaction, batch_id, deduct_qty):
+            batch_ref = db.collection('inventory').document(batch_id)
+            batch_doc = batch_ref.get(transaction=transaction)
+            
+            if not batch_doc.exists:
+                return False, f'Batch {batch_id} not found'
+            
+            data = batch_doc.to_dict() or {}
+            current_qty = 0
+            try:
+                current_qty = int(data.get('qty') or data.get('quantity') or data.get('stock') or 0)
+            except Exception:
+                current_qty = 0
+            
+            if current_qty < deduct_qty:
+                return False, f'Insufficient quantity in batch {batch_id}. Available: {current_qty}, Requested: {deduct_qty}'
+            
+            new_qty = current_qty - deduct_qty
+            transaction.update(batch_ref, {
+                'qty': new_qty,
+                'stock': new_qty,
+                'updated_at': firestore.SERVER_TIMESTAMP
+            })
+            return True, None
+        
+        @firestore.transactional
+        def update_medicine(transaction, medicine_id, deduct_qty):
+            med_ref = db.collection('medicines').document(medicine_id)
+            med_doc = med_ref.get(transaction=transaction)
+            
+            if not med_doc.exists:
+                return False, f'Medicine {medicine_id} not found'
+            
+            data = med_doc.to_dict() or {}
+            current_stock = 0
+            try:
+                current_stock = int(data.get('stock') or 0)
+            except Exception:
+                current_stock = 0
+            
+            if current_stock < deduct_qty:
+                return False, f'Insufficient stock for medicine {medicine_id}. Available: {current_stock}, Requested: {deduct_qty}'
+            
+            new_stock = current_stock - deduct_qty
+            transaction.update(med_ref, {
+                'stock': new_stock,
+                'updated_at': firestore.SERVER_TIMESTAMP
+            })
+            return True, None
+        
+        for item_key, item_data in allocation_plan.items():
+            use_medicine_collection = item_data.get('use_medicine_collection', False)
+            allocations = item_data.get('allocation', [])
+            name = item_data.get('name', 'Unknown')
+            
+            if use_medicine_collection:
+                for alloc in allocations:
+                    qty = alloc.get('qty', 0)
+                    if qty <= 0:
+                        continue
+                    
+                    transaction = db.transaction()
+                    success, error = update_medicine(transaction, item_key, qty)
+                    
+                    if not success:
+                        errors.append({
+                            'item': name,
+                            'error': error
+                        })
+                        for alloc_to_rollback in successful_allocations:
+                            try:
+                                rollback_transaction = db.transaction()
+                                if alloc_to_rollback.get('batch_id'):
+                                    rollback_batch(rollback_transaction, alloc_to_rollback['batch_id'], alloc_to_rollback['qty'])
+                                else:
+                                    rollback_medicine(rollback_transaction, alloc_to_rollback['item_key'], alloc_to_rollback['qty'])
+                            except Exception as rollback_err:
+                                print(f"Rollback error: {str(rollback_err)}")
+                        return False, errors
+                    
+                    successful_allocations.append({
+                        'item_key': item_key,
+                        'batch_id': None,
+                        'qty': qty,
+                        'use_medicine_collection': True
+                    })
+            else:
+                for alloc in allocations:
+                    batch_id = alloc.get('batch_id')
+                    qty = alloc.get('qty', 0)
+                    
+                    if not batch_id or qty <= 0:
+                        continue
+                    
+                    transaction = db.transaction()
+                    success, error = update_inventory(transaction, batch_id, qty)
+                    
+                    if not success:
+                        errors.append({
+                            'item': name,
+                            'batch': alloc.get('batch_number'),
+                            'error': error
+                        })
+                        for alloc_to_rollback in successful_allocations:
+                            try:
+                                rollback_transaction = db.transaction()
+                                if alloc_to_rollback.get('batch_id'):
+                                    rollback_batch(rollback_transaction, alloc_to_rollback['batch_id'], alloc_to_rollback['qty'])
+                                else:
+                                    rollback_medicine(rollback_transaction, alloc_to_rollback['item_key'], alloc_to_rollback['qty'])
+                            except Exception as rollback_err:
+                                print(f"Rollback error: {str(rollback_err)}")
+                        return False, errors
+                    
+                    successful_allocations.append({
+                        'item_key': item_key,
+                        'batch_id': batch_id,
+                        'qty': qty,
+                        'use_medicine_collection': False
+                    })
+        
+        return True, []
+        
+    except Exception as e:
+        print(f"Error in deduct_stock_with_transaction: {str(e)}")
+        return False, [str(e)]
+
+
+@firestore.transactional
+def rollback_batch(transaction, batch_id, qty):
+    """Rollback stock deduction for a batch."""
+    batch_ref = db.collection('inventory').document(batch_id)
+    batch_doc = batch_ref.get(transaction=transaction)
+    
+    if batch_doc.exists:
+        data = batch_doc.to_dict() or {}
+        current_qty = int(data.get('qty') or data.get('quantity') or data.get('stock') or 0)
+        new_qty = current_qty + qty
+        transaction.update(batch_ref, {
+            'qty': new_qty,
+            'stock': new_qty,
+            'updated_at': firestore.SERVER_TIMESTAMP
+        })
+
+
+@firestore.transactional
+def rollback_medicine(transaction, medicine_id, qty):
+    """Rollback stock deduction for a medicine."""
+    med_ref = db.collection('medicines').document(medicine_id)
+    med_doc = med_ref.get(transaction=transaction)
+    
+    if med_doc.exists:
+        data = med_doc.to_dict() or {}
+        current_stock = int(data.get('stock') or 0)
+        new_stock = current_stock + qty
+        transaction.update(med_ref, {
+            'stock': new_stock,
+            'updated_at': firestore.SERVER_TIMESTAMP
+        })
+
+
+def create_stock_transaction_log(allocation_plan, order_id=None, prescription_id=None, transaction_type='out'):
+    """
+    Create a log entry for stock transactions.
+    """
+    if db is None:
+        return
+    
+    try:
+        log_entries = []
+        for item_key, item_data in allocation_plan.items():
+            for alloc in item_data.get('allocation', []):
+                log_entry = {
+                    'item_key': item_key,
+                    'item_name': item_data.get('name'),
+                    'batch_id': alloc.get('batch_id'),
+                    'batch_number': alloc.get('batch_number'),
+                    'qty': alloc.get('qty'),
+                    'expiry': alloc.get('expiry'),
+                    'order_id': order_id,
+                    'prescription_id': prescription_id,
+                    'transaction_type': transaction_type,
+                    'created_at': firestore.SERVER_TIMESTAMP,
+                    'created_by': session.get('user', {}).get('email')
+                }
+                log_entries.append(log_entry)
+        
+        for entry in log_entries:
+            db.collection('stock_transactions').add(entry)
+            
+    except Exception as e:
+        print(f"Error creating stock transaction log: {str(e)}")
+
+
 @app.route('/login')
 def login():
     if 'user' in session:
@@ -659,6 +1088,17 @@ def create_order_submit():
             qn = 0
         if iid:
             items.append({'item_id': iid, 'quantity': qn})
+    
+    is_available, errors, allocation_plan = check_stock_availability(items)
+    
+    if not is_available:
+        error_messages = []
+        for err in errors:
+            error_messages.append(f"{err.get('name')}: {err.get('reason')}")
+        
+        flash('; '.join(error_messages), 'error')
+        return redirect(url_for('create_order'))
+    
     order = {
         'supplier': supplier,
         'items': items,
@@ -675,6 +1115,285 @@ def create_order_submit():
         print(f"Error creating order: {str(e)}")
         flash('An error occurred while creating the order', 'error')
     return redirect(url_for('orders'))
+
+
+@app.route('/orders/<order_id>/fulfill', methods=['POST'])
+@login_required
+def fulfill_order(order_id):
+    """
+    Fulfill an order - deduct stock and update order status.
+    Uses FEFO (First Expiry, First Out) for batch selection.
+    """
+    if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+        content_type = request.headers.get('Content-Type', '')
+        if 'application/json' in content_type:
+            data = request.get_json() or {}
+        else:
+            data = request.form.to_dict()
+    else:
+        data = request.form.to_dict()
+    
+    try:
+        if db is None:
+            raise RuntimeError('Firestore client is not initialized')
+        
+        order_ref = db.collection('orders').document(order_id)
+        order_doc = order_ref.get()
+        
+        if not order_doc.exists:
+            if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+                return jsonify({'error': 'Order not found'}), 404
+            flash('Order not found', 'error')
+            return redirect(url_for('orders'))
+        
+        order_data = order_doc.to_dict() or {}
+        current_status = order_data.get('status', '').lower()
+        
+        completed_statuses = ['completed', 'delivered', 'cancelled', 'تم التسليم', 'مكتمل', 'ملغ']
+        if any(s in current_status for s in completed_statuses):
+            if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+                return jsonify({'error': 'Order already processed or cancelled'}), 400
+            flash('Order already processed or cancelled', 'error')
+            return redirect(url_for('orders'))
+        
+        items = order_data.get('items') or []
+        
+        if not items:
+            if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+                return jsonify({'error': 'No items in order'}), 400
+            flash('No items in order', 'error')
+            return redirect(url_for('orders'))
+        
+        is_available, errors, allocation_plan = check_stock_availability(items)
+        
+        if not is_available:
+            error_details = []
+            for err in errors:
+                error_details.append({
+                    'item_id': err.get('item_id'),
+                    'name': err.get('name'),
+                    'requested': err.get('requested'),
+                    'available': err.get('available'),
+                    'reason': err.get('reason')
+                })
+            
+            if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+                return jsonify({
+                    'error': 'Insufficient stock',
+                    'details': error_details
+                }), 400
+            
+            error_messages = []
+            for err in error_details:
+                error_messages.append(f"{err.get('name')}: {err.get('reason')}")
+            flash('; '.join(error_messages), 'error')
+            return redirect(url_for('orders'))
+        
+        success, deduct_errors = deduct_stock_with_transaction(allocation_plan)
+        
+        if not success:
+            error_msg = '; '.join([e.get('error', str(e)) for e in deduct_errors])
+            if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+                return jsonify({'error': error_msg}), 500
+            flash(error_msg, 'error')
+            return redirect(url_for('orders'))
+        
+        try:
+            order_ref.update({
+                'status': 'completed',
+                'fulfilled_at': firestore.SERVER_TIMESTAMP,
+                'fulfilled_by': session.get('user', {}).get('email'),
+                'allocation_plan': allocation_plan
+            })
+        except Exception as update_err:
+            print(f"Error updating order status: {str(update_err)}")
+        
+        try:
+            create_stock_transaction_log(
+                allocation_plan,
+                order_id=order_id,
+                transaction_type='out'
+            )
+        except Exception as log_err:
+            print(f"Error creating transaction log: {str(log_err)}")
+        
+        if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+            return jsonify({
+                'success': True,
+                'message': 'Order fulfilled successfully',
+                'allocation_plan': allocation_plan
+            })
+        
+        flash('Order fulfilled successfully', 'success')
+        return redirect(url_for('orders'))
+        
+    except Exception as e:
+        print(f"Error fulfilling order: {str(e)}")
+        if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+            return jsonify({'error': str(e)}), 500
+        flash(f'An error occurred: {str(e)}', 'error')
+        return redirect(url_for('orders'))
+
+
+@app.route('/prescriptions/<prescription_id>/dispense', methods=['POST'])
+@login_required
+def dispense_prescription(prescription_id):
+    """
+    Dispense a prescription - deduct stock and update prescription status.
+    Uses FEFO (First Expiry, First Out) for batch selection.
+    """
+    if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+        content_type = request.headers.get('Content-Type', '')
+        if 'application/json' in content_type:
+            data = request.get_json() or {}
+        else:
+            data = request.form.to_dict()
+    else:
+        data = request.form.to_dict()
+    
+    try:
+        if db is None:
+            raise RuntimeError('Firestore client is not initialized')
+        
+        presc_ref = db.collection('prescriptions').document(prescription_id)
+        presc_doc = presc_ref.get()
+        
+        if not presc_doc.exists:
+            if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+                return jsonify({'error': 'Prescription not found'}), 404
+            flash('Prescription not found', 'error')
+            return redirect(url_for('dashboard'))
+        
+        presc_data = presc_doc.to_dict() or {}
+        current_status = presc_data.get('status', '').lower()
+        
+        completed_statuses = ['completed', 'dispensed', 'cancelled', 'تم التسليم', 'مكتمل', 'ملغ']
+        if any(s in current_status for s in completed_statuses):
+            if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+                return jsonify({'error': 'Prescription already dispensed or cancelled'}), 400
+            flash('Prescription already dispensed or cancelled', 'error')
+            return redirect(url_for('dashboard'))
+        
+        medicines = presc_data.get('medicines') or presc_data.get('items') or []
+        
+        if not medicines:
+            if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+                return jsonify({'error': 'No medicines in prescription'}), 400
+            flash('No medicines in prescription', 'error')
+            return redirect(url_for('dashboard'))
+        
+        items = []
+        for med in medicines:
+            item = {
+                'item_id': med.get('medicine_id') or med.get('item_id') or med.get('id'),
+                'name': med.get('name') or med.get('medicine_name'),
+                'quantity': med.get('quantity') or med.get('qty') or 0
+            }
+            items.append(item)
+        
+        is_available, errors, allocation_plan = check_stock_availability(items)
+        
+        if not is_available:
+            error_details = []
+            for err in errors:
+                error_details.append({
+                    'item_id': err.get('item_id'),
+                    'name': err.get('name'),
+                    'requested': err.get('requested'),
+                    'available': err.get('available'),
+                    'reason': err.get('reason')
+                })
+            
+            if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+                return jsonify({
+                    'error': 'Insufficient stock',
+                    'details': error_details
+                }), 400
+            
+            error_messages = []
+            for err in error_details:
+                error_messages.append(f"{err.get('name')}: {err.get('reason')}")
+            flash('; '.join(error_messages), 'error')
+            return redirect(url_for('dashboard'))
+        
+        success, deduct_errors = deduct_stock_with_transaction(allocation_plan)
+        
+        if not success:
+            error_msg = '; '.join([e.get('error', str(e)) for e in deduct_errors])
+            if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+                return jsonify({'error': error_msg}), 500
+            flash(error_msg, 'error')
+            return redirect(url_for('dashboard'))
+        
+        try:
+            presc_ref.update({
+                'status': 'dispensed',
+                'dispensed_at': firestore.SERVER_TIMESTAMP,
+                'dispensed_by': session.get('user', {}).get('email'),
+                'allocation_plan': allocation_plan
+            })
+        except Exception as update_err:
+            print(f"Error updating prescription status: {str(update_err)}")
+        
+        try:
+            create_stock_transaction_log(
+                allocation_plan,
+                prescription_id=prescription_id,
+                transaction_type='out'
+            )
+        except Exception as log_err:
+            print(f"Error creating transaction log: {str(log_err)}")
+        
+        if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+            return jsonify({
+                'success': True,
+                'message': 'Prescription dispensed successfully',
+                'allocation_plan': allocation_plan
+            })
+        
+        flash('Prescription dispensed successfully', 'success')
+        return redirect(url_for('dashboard'))
+        
+    except Exception as e:
+        print(f"Error dispensing prescription: {str(e)}")
+        if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+            return jsonify({'error': str(e)}), 500
+        flash(f'An error occurred: {str(e)}', 'error')
+        return redirect(url_for('dashboard'))
+
+
+@app.route('/api/check-stock', methods=['POST'])
+@login_required
+def api_check_stock():
+    """
+    API endpoint to check stock availability before creating order/prescription.
+    Returns detailed information including FEFO allocation plan if available.
+    """
+    try:
+        content_type = request.headers.get('Content-Type', '')
+        if 'application/json' in content_type:
+            data = request.get_json() or {}
+        else:
+            data = request.form.to_dict()
+        
+        items = data.get('items') or []
+        
+        if not items:
+            return jsonify({'error': 'No items provided'}), 400
+        
+        is_available, errors, allocation_plan = check_stock_availability(items)
+        
+        result = {
+            'available': is_available,
+            'errors': errors,
+            'allocation_plan': allocation_plan
+        }
+        
+        return jsonify(result)
+        
+    except Exception as e:
+        print(f"Error checking stock: {str(e)}")
+        return jsonify({'error': str(e)}), 500
 
 
 @app.route('/suppliers/add', methods=['GET'])
